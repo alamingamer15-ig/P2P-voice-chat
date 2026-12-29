@@ -24,7 +24,8 @@ import org.webrtc.audio.JavaAudioDeviceModule
 class WebRtcManager(
     context: Context,
     private val onIceCandidateGenerated: (IceCandidate) -> Unit,
-    private val onConnectionStateChanged: (PeerConnection.PeerConnectionState) -> Unit
+    private val onConnectionStateChanged: (PeerConnection.PeerConnectionState) -> Unit,
+    initialRemoteVolume: Double = DEFAULT_REMOTE_VOLUME
 ) {
     private val rtcThread = HandlerThread("SimpleMessaging-WebRTC").apply { start() }
     private val rtcHandler = Handler(rtcThread.looper)
@@ -36,6 +37,8 @@ class WebRtcManager(
     private var peerConnection: PeerConnection? = null
     private var audioSource: AudioSource? = null
     private var localAudioTrack: AudioTrack? = null
+    private var remoteAudioTrack: AudioTrack? = null
+    private var remoteVolume: Double = initialRemoteVolume.coerceIn(0.0, 10.0)
     private var released = false
 
     init {
@@ -71,14 +74,23 @@ class WebRtcManager(
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
         }
 
-        peerConnection = factory.createPeerConnection(
+        var createdPc: PeerConnection? = null
+        val pc = factory.createPeerConnection(
             rtcConfig,
             object : PeerConnection.Observer {
                 override fun onIceCandidate(candidate: IceCandidate) {
-                    rtcHandler.post { if (!released) onIceCandidateGenerated(candidate) }
+                    rtcHandler.post {
+                        if (!released && peerConnection === createdPc) {
+                            onIceCandidateGenerated(candidate)
+                        }
+                    }
                 }
                 override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
-                    rtcHandler.post { if (!released) onConnectionStateChanged(newState) }
+                    rtcHandler.post {
+                        if (!released && peerConnection === createdPc) {
+                            onConnectionStateChanged(newState)
+                        }
+                    }
                 }
                 override fun onSignalingChange(state: PeerConnection.SignalingState) {}
                 override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {}
@@ -89,9 +101,19 @@ class WebRtcManager(
                 override fun onRemoveStream(stream: MediaStream) {}
                 override fun onDataChannel(channel: DataChannel) {}
                 override fun onRenegotiationNeeded() {}
-                override fun onAddTrack(receiver: RtpReceiver, streams: Array<out MediaStream>) {}
+                override fun onAddTrack(receiver: RtpReceiver, streams: Array<out MediaStream>) {
+                    val track = receiver.track() as? AudioTrack ?: return
+                    rtcHandler.post {
+                        if (released || peerConnection !== createdPc) return@post
+                        remoteAudioTrack = track
+                        runCatching { track.setVolume(remoteVolume) }
+                    }
+                }
             }
         ) ?: return@postRtc
+
+        createdPc = pc
+        peerConnection = pc
 
         val audioConstraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
@@ -103,7 +125,7 @@ class WebRtcManager(
         audioSource = source
         val track = factory.createAudioTrack("audio_local", source).apply { setEnabled(true) }
         localAudioTrack = track
-        peerConnection?.addTrack(track, listOf("voice_stream"))
+        pc.addTrack(track, listOf("voice_stream"))
     }
 
     fun createOffer(onOfferReady: (String) -> Unit) = postRtc {
@@ -157,6 +179,15 @@ class WebRtcManager(
         localAudioTrack?.setEnabled(!muted)
     }
 
+    /**
+     * Adjusts received voice gain (0.0 = silent, 1.0 = default, up to 10.0).
+     * Applied immediately if a remote track is active and remembered for future tracks.
+     */
+    fun setRemoteVolume(volume: Double) = postRtc {
+        remoteVolume = volume.coerceIn(0.0, 10.0)
+        runCatching { remoteAudioTrack?.setVolume(remoteVolume) }
+    }
+
     fun closePeerConnection() = postRtc { closePeerConnectionOnRtcThread() }
 
     fun release() {
@@ -178,6 +209,8 @@ class WebRtcManager(
     }
 
     private fun closePeerConnectionOnRtcThread() {
+        // Do not call dispose() on remoteAudioTrack; libwebrtc owns it and disposes it with peerConnection.
+        remoteAudioTrack = null
         runCatching { peerConnection?.close() }
         runCatching { peerConnection?.dispose() }
         peerConnection = null
@@ -204,7 +237,10 @@ class WebRtcManager(
                 val extras = listOf(
                     "minptime=10", "useinbandfec=1", "usedtx=1",
                     "maxaveragebitrate=32000", "stereo=0"
-                ).filterNot { line.contains(it.substringBefore("=")) }
+                ).filterNot { kv ->
+                    val key = Regex.escape(kv.substringBefore("="))
+                    Regex("""\b$key=""", RegexOption.IGNORE_CASE).containsMatchIn(line)
+                }
                 if (extras.isEmpty()) line else "$line;${extras.joinToString(";")}"
             }
         } else {
@@ -217,5 +253,9 @@ class WebRtcManager(
         override fun onSetSuccess() {}
         override fun onCreateFailure(error: String?) {}
         override fun onSetFailure(error: String?) {}
+    }
+
+    companion object {
+        const val DEFAULT_REMOTE_VOLUME = 2.0
     }
 }
