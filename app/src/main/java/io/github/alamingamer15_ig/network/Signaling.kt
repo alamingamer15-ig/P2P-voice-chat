@@ -34,8 +34,13 @@ class SignalingServer(
     @Volatile
     private var activeConnection: ClientConnection? = null
 
+    @Volatile
+    private var acceptThread: Thread? = null
+
     fun start() {
-        executor.execute {
+        if (acceptThread?.isAlive == true) return
+
+        acceptThread = Thread({
             try {
                 val ss = ServerSocket(port).apply { reuseAddress = true }
                 serverSocket = ss
@@ -48,13 +53,22 @@ class SignalingServer(
                     val conn = ClientConnection(socket)
                     val requestId = UUID.randomUUID().toString()
                     pendingSockets[requestId] = conn
-                    executor.execute { readLoop(requestId, conn) }
+                    Thread(
+                        { readLoop(requestId, conn) },
+                        "signaling-reader-$requestId"
+                    ).apply {
+                        isDaemon = true
+                        start()
+                    }
                 }
             } catch (e: Exception) {
                 if (serverSocket?.isClosed == false) {
                     listener.onError("Signaling server error: ${e.localizedMessage}")
                 }
             }
+        }, "signaling-accept").apply {
+            isDaemon = true
+            start()
         }
     }
 
@@ -100,8 +114,9 @@ class SignalingServer(
 
     fun denyJoin(requestId: String, reason: String = "Host declined your request") {
         val conn = pendingSockets.remove(requestId) ?: return
-        sendJson(conn, JSONObject().put("type", "JOIN_DENIED").put("reason", reason))
-        executor.execute { conn.close() }
+        sendJson(conn, JSONObject().put("type", "JOIN_DENIED").put("reason", reason)) {
+            conn.close()
+        }
     }
 
     fun sendOffer(sdp: String) = activeConnection?.let {
@@ -136,23 +151,40 @@ class SignalingServer(
         serverSocket = null
     }
 
-    private fun sendJson(conn: ClientConnection, json: JSONObject) {
-        executor.execute {
-            runCatching {
-                synchronized(conn.writer) {
+    private fun sendJson(
+        conn: ClientConnection,
+        json: JSONObject,
+        afterWrite: (() -> Unit)? = null
+    ) {
+        try {
+            conn.writeExecutor.execute {
+                try {
                     conn.writer.write(json.toString())
                     conn.writer.newLine()
                     conn.writer.flush()
+                    afterWrite?.invoke()
+                } catch (_: Exception) {
+                    conn.close()
                 }
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            conn.close()
         }
     }
 
     private class ClientConnection(val socket: Socket) {
         val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8), 1024)
         val writer = BufferedWriter(OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8), 1024)
+
+        // A per-socket queue preserves protocol order even when callers enqueue from
+        // different threads (notably JOIN_ACCEPTED followed by the SDP OFFER).
+        val writeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+            Thread(task, "signaling-writer").apply { isDaemon = true }
+        }
+
         fun close() {
             runCatching { socket.close() }
+            writeExecutor.shutdownNow()
         }
     }
 }
