@@ -442,13 +442,13 @@ class VoiceCallService : Service() {
     }
 
     override fun onDestroy() {
-        super.onDestroy()
         webRtcManager?.release()
         webRtcManager = null
         signalingServer?.stop()
         signalingClient?.close()
         restoreAudioMode()
         ioExecutor.shutdownNow()
+        super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
