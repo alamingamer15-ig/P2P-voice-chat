@@ -1,5 +1,6 @@
 package io.github.alamingamer15_ig.service
 
+import android.media.AudioDeviceInfo
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -15,6 +16,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import io.github.alamingamer15_ig.MainActivity
@@ -303,9 +305,11 @@ class VoiceCallService : Service() {
             audioManager.requestAudioFocus(null, AudioManager.STREAM_VOICE_CALL, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
         }
         audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+        enableLoudspeaker()
     }
 
     private fun restoreAudioMode() {
+		resetSpeakerRouting()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             (audioFocusRequest as? AudioFocusRequest)?.let { audioManager.abandonAudioFocusRequest(it) }
             audioFocusRequest = null
@@ -451,6 +455,30 @@ class VoiceCallService : Service() {
         super.onDestroy()
     }
 
+    private fun enableLoudspeaker() {
+		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+    		val speaker = audioManager.availableCommunicationDevices
+    	        .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+     	   if (speaker != null) {
+   	  	       audioManager.setCommunicationDevice(speaker)
+   	     }
+  	  } else {
+     	   @Suppress("DEPRECATION")
+    	    audioManager.isSpeakerphoneOn = true
+  	  }
+	}
+
+	private fun resetSpeakerRouting() {
+	    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+	        audioManager.clearCommunicationDevice()
+	    } else {
+   			@Suppress("DEPRECATION")
+  			audioManager.isSpeakerphoneOn = false
+ 	   }
+	}
+
+
+    
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
