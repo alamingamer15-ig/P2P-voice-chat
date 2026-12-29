@@ -256,6 +256,6 @@ class WebRtcManager(
     }
 
     companion object {
-        const val DEFAULT_REMOTE_VOLUME = 2.0
+        const val DEFAULT_REMOTE_VOLUME = 4.5
     }
 }
