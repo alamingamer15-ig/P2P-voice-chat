@@ -1,6 +1,8 @@
 package io.github.alamingamer15_ig.rtc
 
 import android.content.Context
+import android.os.Handler
+import android.os.HandlerThread
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
 import org.webrtc.DataChannel
@@ -15,56 +17,69 @@ import org.webrtc.SessionDescription
 import org.webrtc.audio.JavaAudioDeviceModule
 
 /**
- * Audio-only WebRTC manager tuned for low RAM + crisp voice quality (Opus mono, 32 kbps, FEC, DTX).
- * No video factories, no video tracks, no data channels.
+ * Audio-only WebRTC manager. All app-originated libwebrtc API calls and
+ * resource lifecycle operations are serialized on a dedicated HandlerThread.
+ * libwebrtc continues to manage its own internal signaling/network threads.
  */
 class WebRtcManager(
     context: Context,
     private val onIceCandidateGenerated: (IceCandidate) -> Unit,
     private val onConnectionStateChanged: (PeerConnection.PeerConnectionState) -> Unit
 ) {
-    private val peerConnectionFactory: PeerConnectionFactory
-    private val audioDeviceModule: JavaAudioDeviceModule
+    private val rtcThread = HandlerThread("SimpleMessaging-WebRTC").apply { start() }
+    private val rtcHandler = Handler(rtcThread.looper)
+    private val appContext = context.applicationContext
+
+    // Accessed only on rtcThread.
+    private var peerConnectionFactory: PeerConnectionFactory? = null
+    private var audioDeviceModule: JavaAudioDeviceModule? = null
     private var peerConnection: PeerConnection? = null
     private var audioSource: AudioSource? = null
     private var localAudioTrack: AudioTrack? = null
+    private var released = false
 
     init {
-        val initOptions = PeerConnectionFactory.InitializationOptions.builder(context)
+        rtcHandler.post {
+            if (!released) initializeFactory()
+        }
+    }
+
+    private fun initializeFactory() {
+        val initOptions = PeerConnectionFactory.InitializationOptions.builder(appContext)
             .createInitializationOptions()
         PeerConnectionFactory.initialize(initOptions)
 
-        audioDeviceModule = JavaAudioDeviceModule.builder(context)
+        val adm = JavaAudioDeviceModule.builder(appContext)
             .setUseHardwareAcousticEchoCanceler(true)
             .setUseHardwareNoiseSuppressor(true)
             .createAudioDeviceModule()
-
+        audioDeviceModule = adm
         peerConnectionFactory = PeerConnectionFactory.builder()
-            .setAudioDeviceModule(audioDeviceModule)
+            .setAudioDeviceModule(adm)
             .createPeerConnectionFactory()
     }
 
-    fun startPeerConnection() {
-        closePeerConnection()
-
-        // Direct IP-to-IP: empty iceServers uses UDP host candidates (no STUN/TURN server).
+    fun startPeerConnection() = postRtc {
+        closePeerConnectionOnRtcThread()
+        val factory = peerConnectionFactory ?: return@postRtc
         val rtcConfig = PeerConnection.RTCConfiguration(emptyList()).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
-            // Keep RAM tight: no pre-allocated candidate pool & bounded jitter buffer
             iceCandidatePoolSize = 0
             audioJitterBufferMaxPackets = 50
             audioJitterBufferFastAccelerate = true
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
         }
 
-        peerConnection = peerConnectionFactory.createPeerConnection(
+        peerConnection = factory.createPeerConnection(
             rtcConfig,
             object : PeerConnection.Observer {
-                override fun onIceCandidate(candidate: IceCandidate) = onIceCandidateGenerated(candidate)
-                override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) =
-                    onConnectionStateChanged(newState)
-
+                override fun onIceCandidate(candidate: IceCandidate) {
+                    rtcHandler.post { if (!released) onIceCandidateGenerated(candidate) }
+                }
+                override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
+                    rtcHandler.post { if (!released) onConnectionStateChanged(newState) }
+                }
                 override fun onSignalingChange(state: PeerConnection.SignalingState) {}
                 override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {}
                 override fun onIceConnectionReceivingChange(receiving: Boolean) {}
@@ -76,7 +91,7 @@ class WebRtcManager(
                 override fun onRenegotiationNeeded() {}
                 override fun onAddTrack(receiver: RtpReceiver, streams: Array<out MediaStream>) {}
             }
-        )
+        ) ?: return@postRtc
 
         val audioConstraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
@@ -84,65 +99,85 @@ class WebRtcManager(
             mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
         }
-
-        audioSource = peerConnectionFactory.createAudioSource(audioConstraints)
-        localAudioTrack = peerConnectionFactory.createAudioTrack("audio_local", audioSource).apply {
-            setEnabled(true)
-        }
-        peerConnection?.addTrack(localAudioTrack, listOf("voice_stream"))
+        val source = factory.createAudioSource(audioConstraints)
+        audioSource = source
+        val track = factory.createAudioTrack("audio_local", source).apply { setEnabled(true) }
+        localAudioTrack = track
+        peerConnection?.addTrack(track, listOf("voice_stream"))
     }
 
-    fun createOffer(onOfferReady: (String) -> Unit) {
-        val pc = peerConnection ?: return
-        val constraints = MediaConstraints().apply {
-            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
-        }
+    fun createOffer(onOfferReady: (String) -> Unit) = postRtc {
+        val pc = peerConnection ?: return@postRtc
+        val constraints = audioSdpConstraints()
         pc.createOffer(object : SimpleSdpObserver() {
             override fun onCreateSuccess(desc: SessionDescription) {
-                val tuned = tuneOpusSdp(desc.description)
-                val tunedDesc = SessionDescription(desc.type, tuned)
-                pc.setLocalDescription(SimpleSdpObserver(), tunedDesc)
-                onOfferReady(tuned)
+                rtcHandler.post {
+                    if (released || peerConnection !== pc) return@post
+                    val tuned = tuneOpusSdp(desc.description)
+                    pc.setLocalDescription(SimpleSdpObserver(), SessionDescription(desc.type, tuned))
+                    onOfferReady(tuned)
+                }
             }
         }, constraints)
     }
 
-    fun handleOfferAndCreateAnswer(sdp: String, onAnswerReady: (String) -> Unit) {
-        val pc = peerConnection ?: return
-        val remoteDesc = SessionDescription(SessionDescription.Type.OFFER, sdp)
+    fun handleOfferAndCreateAnswer(sdp: String, onAnswerReady: (String) -> Unit) = postRtc {
+        val pc = peerConnection ?: return@postRtc
         pc.setRemoteDescription(object : SimpleSdpObserver() {
             override fun onSetSuccess() {
-                val constraints = MediaConstraints().apply {
-                    mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-                    mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
+                rtcHandler.post {
+                    if (released || peerConnection !== pc) return@post
+                    pc.createAnswer(object : SimpleSdpObserver() {
+                        override fun onCreateSuccess(answerDesc: SessionDescription) {
+                            rtcHandler.post {
+                                if (released || peerConnection !== pc) return@post
+                                val tuned = tuneOpusSdp(answerDesc.description)
+                                pc.setLocalDescription(SimpleSdpObserver(), SessionDescription(answerDesc.type, tuned))
+                                onAnswerReady(tuned)
+                            }
+                        }
+                    }, audioSdpConstraints())
                 }
-                pc.createAnswer(object : SimpleSdpObserver() {
-                    override fun onCreateSuccess(answerDesc: SessionDescription) {
-                        val tuned = tuneOpusSdp(answerDesc.description)
-                        val tunedDesc = SessionDescription(answerDesc.type, tuned)
-                        pc.setLocalDescription(SimpleSdpObserver(), tunedDesc)
-                        onAnswerReady(tuned)
-                    }
-                }, constraints)
             }
-        }, remoteDesc)
+        }, SessionDescription(SessionDescription.Type.OFFER, sdp))
     }
 
-    fun handleAnswer(sdp: String) {
-        val pc = peerConnection ?: return
-        pc.setRemoteDescription(SimpleSdpObserver(), SessionDescription(SessionDescription.Type.ANSWER, sdp))
+    fun handleAnswer(sdp: String) = postRtc {
+        peerConnection?.setRemoteDescription(
+            SimpleSdpObserver(),
+            SessionDescription(SessionDescription.Type.ANSWER, sdp)
+        )
     }
 
-    fun addIceCandidate(sdpMid: String, sdpMLineIndex: Int, candidate: String) {
+    fun addIceCandidate(sdpMid: String, sdpMLineIndex: Int, candidate: String) = postRtc {
         peerConnection?.addIceCandidate(IceCandidate(sdpMid, sdpMLineIndex, candidate))
     }
 
-    fun setMuted(muted: Boolean) {
+    fun setMuted(muted: Boolean) = postRtc {
         localAudioTrack?.setEnabled(!muted)
     }
 
-    fun closePeerConnection() {
+    fun closePeerConnection() = postRtc { closePeerConnectionOnRtcThread() }
+
+    fun release() {
+        rtcHandler.post {
+            if (released) return@post
+            released = true
+            closePeerConnectionOnRtcThread()
+            runCatching { peerConnectionFactory?.dispose() }
+            peerConnectionFactory = null
+            runCatching { audioDeviceModule?.release() }
+            audioDeviceModule = null
+            rtcThread.quitSafely()
+        }
+    }
+
+    private fun postRtc(action: () -> Unit) {
+        if (!rtcThread.isAlive) return
+        rtcHandler.post { if (!released) action() }
+    }
+
+    private fun closePeerConnectionOnRtcThread() {
         runCatching { peerConnection?.close() }
         runCatching { peerConnection?.dispose() }
         peerConnection = null
@@ -152,20 +187,11 @@ class WebRtcManager(
         audioSource = null
     }
 
-    fun release() {
-        closePeerConnection()
-        runCatching { peerConnectionFactory.dispose() }
-        runCatching { audioDeviceModule.release() }
+    private fun audioSdpConstraints() = MediaConstraints().apply {
+        mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+        mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
     }
 
-    /**
-     * Tunes Opus SDP fmtp for crisp speech with minimal buffer & CPU/RAM overhead:
-     * - mono (stereo=0): halves codec buffers for mic voice
-     * - maxaveragebitrate=32000: clean wideband/fullband voice clarity
-     * - useinbandfec=1: recovers lost UDP packets without large jitter buffers
-     * - usedtx=1: saves bandwidth & CPU during silence
-     * - minptime=10: low-latency frames
-     */
     private fun tuneOpusSdp(sdp: String): String {
         val opusMatch = Regex("""a=rtpmap:(\d+)\s+opus/48000/2""", RegexOption.IGNORE_CASE).find(sdp)
             ?: return sdp
@@ -173,15 +199,12 @@ class WebRtcManager(
         val fmtpParams = "minptime=10;useinbandfec=1;usedtx=1;maxaveragebitrate=32000;stereo=0"
         val fmtpRegex = Regex("""(a=fmtp:$pt\s+[^\r\n]*)""")
         return if (fmtpRegex.containsMatchIn(sdp)) {
-            fmtpRegex.replace(sdp) { m ->
-                val line = m.groupValues[1]
+            fmtpRegex.replace(sdp) { match ->
+                val line = match.groupValues[1]
                 val extras = listOf(
-                    "minptime=10",
-                    "useinbandfec=1",
-                    "usedtx=1",
-                    "maxaveragebitrate=32000",
-                    "stereo=0"
-                ).filterNot { kv -> line.contains(kv.substringBefore("=")) }
+                    "minptime=10", "useinbandfec=1", "usedtx=1",
+                    "maxaveragebitrate=32000", "stereo=0"
+                ).filterNot { line.contains(it.substringBefore("=")) }
                 if (extras.isEmpty()) line else "$line;${extras.joinToString(";")}"
             }
         } else {
